@@ -435,14 +435,13 @@ bool ezs_find_download_file(const char *body, const char *directory,
         if (n < 0 || (size_t)n >= sizeof(input) ||
             ezp_canon_dir(input, canon, sizeof(canon)) != EZP_OK) return false;
         char *last = strrchr(canon, '\\');
-        if (!last || last == canon + 2) return false;
-        *last = '\0';
-        bool same = strlen(canon) == strlen(directory);
-        for (size_t i = 0; same && canon[i]; i++) {
+        if (!last || last < canon + 2 || !last[1]) return false;
+        size_t dir_len = (last == canon + 2) ? 3 : (size_t)(last - canon);
+        bool same = dir_len == strlen(directory);
+        for (size_t i = 0; same && i < dir_len; i++) {
             same = tolower((unsigned char)canon[i]) ==
                    tolower((unsigned char)directory[i]);
         }
-        *last = '\\';
         if (!same || strlen(canon + 3) >= file_cap) return false;
         char meta[128];
         decode_entities(line, (size_t)(a - line), meta, sizeof(meta));

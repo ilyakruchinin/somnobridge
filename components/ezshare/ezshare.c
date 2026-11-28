@@ -453,23 +453,23 @@ esp_err_t ezs_download(const char *canon_dir, const char *name,
             /* card's own listing href verbatim: file=<dir>\<dl_name> —
              * kept as last resort; EZShare may only accept the alias
              * it issued even though the long name is canonical       */
-            if (!dl_name || !dl_name[0]) {
+            if (!dl_name || !dl_name[0] || !strcmp(dl_name, name)) {
                 continue;
             }
             char fpath[368];
-            snprintf(fpath, sizeof(fpath), "%.320s\\%s",
-                     canon_dir + 3, dl_name);
-            if (build_url(url, sizeof(url), "download", "file", fpath,
+            if (ezp_download_relpath(canon_dir, dl_name,
+                                     fpath, sizeof(fpath)) != EZP_OK ||
+                build_url(url, sizeof(url), "download", "file", fpath,
                           NULL, NULL) < 0) {
                 return ESP_ERR_INVALID_ARG;
             }
         } else if (form == 0) {
             char fpath[368];
-            /* card expects a root-relative path: DATALOG\...\name
-             * (canon_dir is "A:\DATALOG\..." — skip "A:\", 3 chars)   */
-            snprintf(fpath, sizeof(fpath), "%.320s\\%s",
-                     canon_dir + 3, name);
-            if (build_url(url, sizeof(url), "download", "file", fpath,
+            /* card expects a root-relative path without leading '\':
+             * STR.edf at root, DATALOG\...\name in subdirectories     */
+            if (ezp_download_relpath(canon_dir, name,
+                                     fpath, sizeof(fpath)) != EZP_OK ||
+                build_url(url, sizeof(url), "download", "file", fpath,
                           NULL, NULL) < 0) {
                 return ESP_ERR_INVALID_ARG;
             }

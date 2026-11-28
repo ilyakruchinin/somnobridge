@@ -243,6 +243,30 @@ bool ezp_datalog_day(const char *canon_dir, char day[9])
     return true;
 }
 
+ezp_err_t ezp_download_relpath(const char *canon_dir, const char *name,
+                               char *out, size_t cap)
+{
+    if (!out || cap == 0) {
+        return EZP_ERR_LEN;
+    }
+    if (!canon_dir || strncmp(canon_dir, "A:\\", 3) != 0) {
+        out[0] = '\0';
+        return EZP_ERR_DRIVE;
+    }
+    if (ezp_validate_name(name) != EZP_OK) {
+        out[0] = '\0';
+        return EZP_ERR_NAME;
+    }
+    const char *rel = canon_dir + 3;
+    int n = rel[0] ? snprintf(out, cap, "%s\\%s", rel, name)
+                   : snprintf(out, cap, "%s", name);
+    if (n < 0 || (size_t)n >= cap) {
+        out[0] = '\0';
+        return EZP_ERR_LEN;
+    }
+    return EZP_OK;
+}
+
 size_t ezp_urlencode(const char *in, char *out, size_t cap)
 {
     static const char hexd[] = "0123456789ABCDEF";

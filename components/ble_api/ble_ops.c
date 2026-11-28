@@ -28,6 +28,7 @@
 #include "mbedtls/sha256.h"
 #include "esp_random.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 /* bounded copy that always NUL-terminates; GCC 14 promotes the
@@ -44,7 +45,7 @@ static void copy_bounded(char *dst, size_t cap, const char *src)
 /* ---------------- state ---------------- */
 
 static blep_reasm_t s_reasm;
-static uint32_t     s_resp_id;
+static atomic_uint_least32_t s_resp_id;
 
 /* outbound stream state (one at a time) */
 static struct {
@@ -163,11 +164,15 @@ typedef struct {
     char    *json;                 /* heap copy                        */
 } tx_msg_t;
 
-static QueueHandle_t s_txq;
-static TaskHandle_t  s_tx_task;
+static QueueHandle_t     s_txq;
+static TaskHandle_t      s_tx_task;
+static SemaphoreHandle_t s_ctrl_tx_mtx;
 
-/* Fragment + send one JSON message. Safe only off the host task. */
-static size_t send_json_now(uint32_t rid, const char *json, size_t len)
+/* Fragment + send one JSON message. Serialized on s_ctrl_tx_mtx across
+ * ble_tx_task and ble_stream_task so multi-fragment indications never
+ * interleave on the Control characteristic. */
+static size_t send_json_locked(uint32_t rid, const char *json, size_t len,
+                               bool only_if_latest)
 {
     uint16_t mtu = ble_svc_att_mtu();
     /* blep_build_frame takes the whole ATT payload budget (header +
@@ -178,12 +183,16 @@ static size_t send_json_now(uint32_t rid, const char *json, size_t len)
     uint16_t budget = mtu > 3 ? (uint16_t)(mtu - 3) : 0;
     uint16_t room = budget > sizeof(blep_hdr_t)
                       ? (uint16_t)(budget - sizeof(blep_hdr_t)) : 0;
-    if (!room || !len) {
+    if (!room || !len || !s_ctrl_tx_mtx) {
         return 0;
     }
+    xSemaphoreTake(s_ctrl_tx_mtx, portMAX_DELAY);
     size_t off = 0;
+    if (only_if_latest && atomic_load(&s_resp_id) != rid) {
+        goto done;
+    }
     uint8_t frame[256];
-    while (off < len || (off == 0 && len == 0)) {
+    while (off < len) {
         size_t n = len - off;
         if (n > room) n = room;
         bool first = off == 0, last = off + n >= len;
@@ -194,7 +203,7 @@ static size_t send_json_now(uint32_t rid, const char *json, size_t len)
         int64_t giveup = esp_timer_get_time() + 15LL * 1000 * 1000;
         while (!ble_svc_control_indicate(frame, fl)) {
             if (!ble_svc_authorized() || !ble_svc_control_subscribed()) {
-                return off;
+                goto done;
             }
             /* stream bursts can pin the whole mbuf pool until the
              * controller drains them; the END verdict must outlast
@@ -202,13 +211,20 @@ static size_t send_json_now(uint32_t rid, const char *json, size_t len)
             if (esp_timer_get_time() >= giveup) {            /* ~15 s */
                 ESP_LOGW("ble", "indicate stalled at off=%u/%u",
                          (unsigned)off, (unsigned)len);
-                return off;
+                goto done;
             }
             vTaskDelay(pdMS_TO_TICKS(20));
         }
         off += n;
     }
+done:
+    xSemaphoreGive(s_ctrl_tx_mtx);
     return off;
+}
+
+static size_t send_json_now(uint32_t rid, const char *json, size_t len)
+{
+    return send_json_locked(rid, json, len, false);
 }
 
 /* Queue a JSON response for the BLE worker task. */
@@ -318,14 +334,23 @@ static void send_stream_end(uint32_t rid, const char *op,
     }
     if (attempt == 3) {
         ESP_LOGW("ble", "STREAM_END indication undelivered");
-    } else if (ble_svc_authorized() && ble_svc_control_subscribed()) {
+    } else {
         /* Fragments can be lost in flight even when every indicate
          * queued cleanly (host-side ACL RX overrun under notify flood).
          * The receiver drops poisoned state on a fresh FLAG_START, so a
-         * redundant second copy heals that loss; if the first copy
-         * arrived fine the duplicate reassembles into an unread slot. */
-        vTaskDelay(pdMS_TO_TICKS(300));
-        send_json_now(rid, msg, total);
+         * redundant second copy heals that loss — but only if the peer
+         * has not already moved on to a newer request. */
+        for (int i = 0; i < 15; i++) {
+            if (atomic_load(&s_resp_id) != rid ||
+                !ble_svc_authorized() || !ble_svc_control_subscribed()) {
+                break;
+            }
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+        if (atomic_load(&s_resp_id) == rid &&
+            ble_svc_authorized() && ble_svc_control_subscribed()) {
+            send_json_locked(rid, msg, total, true);
+        }
     }
     free(msg);
 }
@@ -2212,7 +2237,7 @@ int ble_ops_on_write(uint16_t conn, const uint8_t *data, uint16_t len)
         if (!done) {
             return 0;                 /* more fragments coming        */
         }
-        s_resp_id = rid;
+        atomic_store(&s_resp_id, rid);
         cJSON *j = cJSON_ParseWithLength((const char *)s_reasm.buf,
                                          s_reasm.len);
         if (!j) {
@@ -2306,14 +2331,22 @@ int ble_ops_on_subscribe(uint16_t conn, uint16_t attr, bool sub)
 esp_err_t ble_ops_init(void)
 {
     blep_reasm_init(&s_reasm);
+    s_ctrl_tx_mtx = xSemaphoreCreateMutex();
+    if (!s_ctrl_tx_mtx) {
+        return ESP_ERR_NO_MEM;
+    }
     s_txq = xQueueCreate(8, sizeof(tx_msg_t));
     if (!s_txq) {
+        vSemaphoreDelete(s_ctrl_tx_mtx);
+        s_ctrl_tx_mtx = NULL;
         return ESP_ERR_NO_MEM;
     }
     if (xTaskCreatePinnedToCore(ble_tx_task, "ble_tx", 4096, NULL, 6,
                                &s_tx_task, 1) != pdPASS) {
         vQueueDelete(s_txq);
         s_txq = NULL;
+        vSemaphoreDelete(s_ctrl_tx_mtx);
+        s_ctrl_tx_mtx = NULL;
         return ESP_ERR_NO_MEM;
     }
     /* ble_stream_task runs ezs_download -> esp_http_client (stack-hungry)
@@ -2331,6 +2364,8 @@ esp_err_t ble_ops_init(void)
         s_tx_task = NULL;
         vQueueDelete(s_txq);
         s_txq = NULL;
+        vSemaphoreDelete(s_ctrl_tx_mtx);
+        s_ctrl_tx_mtx = NULL;
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;

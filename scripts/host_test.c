@@ -337,6 +337,38 @@ static void test_parser(void)
               "X.edf", file, sizeof(file), token, sizeof(token)),
               "reject listing-derived traversal");
 
+    const char *root_listing =
+        "<html><body><pre>\r\n"
+        "   2026- 8-26   17:31:54          1KB   "
+        "<a href=\"http://192.168.4.1/download?file=IDENTI~1.TGT\">"
+        " Identification.tgt</a>\r\n"
+        "   2026-11-27   22:12: 2        110KB   "
+        "<a href=\"http://192.168.4.1/download?file=STR.edf\">"
+        " STR.edf</a>\r\n"
+        "</pre></body></html>";
+    CHECK(ezs_find_download_file(root_listing, "A:\\",
+              "STR.edf", file, sizeof(file), token, sizeof(token)),
+          "resolve root-level download file");
+    CHECK(!strcmp(file, "STR.edf") && !strcmp(token, "110KB"),
+          "root file path has no leading backslash");
+    CHECK(ezs_find_download_file(root_listing, "A:\\",
+              "Identification.tgt", file, sizeof(file), token, sizeof(token)),
+          "resolve root-level 8.3 alias download file");
+    CHECK(!strcmp(file, "IDENTI~1.TGT") && !strcmp(token, "1KB"),
+          "root 8.3 alias and size token retained");
+    CHECK(!ezs_find_download_file(root_listing, "A:\\DATALOG\\20240101",
+              "STR.edf", file, sizeof(file), token, sizeof(token)),
+          "reject root entry when querying subdir");
+    CHECK(!ezs_find_download_file(k_listing, "A:\\",
+              "20240101_235752_BRP.edf", file, sizeof(file), token, sizeof(token)),
+          "reject subdir entry when querying root");
+    const char *root_traversal =
+        "<pre>2024-01-01 00:00:00 1KB "
+        "<a href=\"download?file=..%5CSTR.edf\">STR.edf</a>\n</pre>";
+    CHECK(!ezs_find_download_file(root_traversal, "A:\\",
+              "STR.edf", file, sizeof(file), token, sizeof(token)),
+          "reject root traversal download");
+
     const char *login = "<html><form action=\"/login\"></form></html>";
     CHECK(ezs_parse_dir(login, e, &n) == EZS_ERR_NOT_LISTING,
           "login page rejected");
@@ -441,6 +473,31 @@ static void test_paths(void)
     CHECK(ezp_build_card_url(url, sizeof(url), UINT32_C(0xc0a80401),
           "dir", "dir", long_query, NULL, NULL) > 600 &&
           url[strlen(url) - 1] == 'x', "long encoded query is not clipped");
+
+    char rel[128];
+    CHECK(ezp_download_relpath("A:\\", "STR.edf", rel, sizeof(rel)) == EZP_OK &&
+          !strcmp(rel, "STR.edf"),
+          "root download relpath has no leading backslash");
+    CHECK(ezp_build_card_url(url, sizeof(url), UINT32_C(0xc0a80401),
+          "download", "file", rel, NULL, NULL) > 0 &&
+          !strcmp(url, "http://192.168.4.1/download?file=STR.edf"),
+          "root download URL has no leading backslash");
+    CHECK(ezp_download_relpath("A:\\", "Identification.tgt", rel, sizeof(rel))
+          == EZP_OK && !strcmp(rel, "Identification.tgt"),
+          "root Identification.tgt relpath");
+    CHECK(ezp_download_relpath("A:\\SETTINGS", "CurrentSettings.json",
+          rel, sizeof(rel)) == EZP_OK &&
+          !strcmp(rel, "SETTINGS\\CurrentSettings.json"),
+          "SETTINGS download relpath");
+    CHECK(ezp_download_relpath("A:\\DATALOG\\20240101",
+          "20240101_220000_BRP.edf", rel, sizeof(rel)) == EZP_OK &&
+          !strcmp(rel, "DATALOG\\20240101\\20240101_220000_BRP.edf"),
+          "DATALOG download relpath");
+    CHECK(ezp_download_relpath("B:\\", "STR.edf", rel, sizeof(rel)) != EZP_OK &&
+          ezp_download_relpath("A:\\", "..", rel, sizeof(rel)) != EZP_OK &&
+          ezp_download_relpath("A:\\", "a\\b", rel, sizeof(rel)) != EZP_OK &&
+          ezp_download_relpath("A:\\", "STR.edf", rel, 4) == EZP_ERR_LEN,
+          "download relpath rejects invalid drive/name/buffer");
 }
 
 /* ---------------- catalog ---------------- */

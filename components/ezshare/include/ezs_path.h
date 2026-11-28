@@ -69,6 +69,16 @@ bool ezp_datalog_day(const char *canon_dir, char day[9]);
 /** Percent-encode one query value, once (everything but unreserved). */
 size_t ezp_urlencode(const char *in, char *out, size_t cap);
 
+/**
+ * Build the root-relative `?file=` value for `/download`:
+ *   "A:\", "STR.edf"                    -> "STR.edf"
+ *   "A:\SETTINGS", "CurrentSettings.json" -> "SETTINGS\CurrentSettings.json"
+ *   "A:\DATALOG\20240101", "a.edf"      -> "DATALOG\20240101\a.edf"
+ * Never emits a leading backslash for card root.
+ */
+ezp_err_t ezp_download_relpath(const char *canon_dir, const char *name,
+                               char *out, size_t cap);
+
 int ezp_build_card_url(char *out, size_t cap, uint32_t card_ip,
                        const char *endpoint,
                        const char *q1_name, const char *q1_val,
