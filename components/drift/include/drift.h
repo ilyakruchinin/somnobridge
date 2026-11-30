@@ -537,12 +537,14 @@ void      drift_card_fw_note(const char *fw); /* diagnostic only      */
  * never be restored as a usable fallback, no matter its CRC.          */
 #define DRIFT_PLAUSIBLE_MS     (24LL*3600*1000)
 #define DRIFT_REF_MIN_MS       1577836800000LL   /* 2020-01-01 UTC     */
-/* Session-end save gate is wider than the live-window gate: OUT is
- * declared ~125 s of quiet + clean rounds after the last growth, and
- * the newest bracketed reference may predate the pause by up to one
- * flush period (~62 s). The 240 s limit is a best-effort allowance,
- * not a guarantee of continuity; the effective-width gate remains.  */
-#define DRIFT_FIN_REF_MAX_US   (240LL*1000*1000) /* finalize ref age  */
+/* Session-end save gate is wider than the live-window gate: after the
+ * last periodic beacon (BRP) flush, post-mask-off summary writes
+ * (EVE/CSL/PLD/SAD) still reset therapy_on_growth(), pushing
+ * PROVISIONAL_OUT_MS (125 s) plus 2 quiet confirmation rounds plus one
+ * pre-pause flush period (~62 s) to ~300 s before OUT is declared. The
+ * 360 s limit covers that tail (adding only 60 ms transport widening at
+ * 500 ppm vs 240 s) while keeping the DRIFT_SAVE_GOOD_MS (2000 ms) gate. */
+#define DRIFT_FIN_REF_MAX_US   (360LL*1000*1000) /* finalize ref age  */
 
 typedef enum {
     DRIFT_SEL_NONE = 0,

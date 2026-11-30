@@ -167,7 +167,7 @@ anchor_result_t drift_time_commit(uint32_t request_id, uint64_t t4_utc_us,
         for (int i = 0; i < s_nanchors; i++) {
             const drift_anchor_t *o = &s_anchors[i];
             double dt = (double)(a.mono_us - o->mono_us);
-            double bound = (double)(o->uncertainty_us + a.uncertainty_us)
+            double bound = (double)o->uncertainty_us + (double)a.uncertainty_us
                          + (dt < 0 ? -dt : dt) * DRIFT_EXTRAP_PPM / 1e6;
             double gap = (double)(a.utc_us - o->utc_us) - dt;
             if (gap < 0) gap = -gap;
@@ -208,12 +208,12 @@ bool drift_map_utc(int64_t mono_us, int64_t *utc_lo, int64_t *utc_hi)
     if (a && b) {
         /* affine interpolation, uncertainty = linear blend of endpoint
          * uncertainties (conservative envelope, §8.1)                  */
-        double f = (double)(mono_us - a->mono_us) /
-                   (double)(b->mono_us - a->mono_us);
+        double denom = (double)(b->mono_us - a->mono_us);
+        double f = denom > 0.0 ? (double)(mono_us - a->mono_us) / denom : 0.0;
         double mid = (double)a->utc_us +
                      f * (double)(b->utc_us - a->utc_us);
-        double unc = a->uncertainty_us +
-                     f * (double)(b->uncertainty_us - a->uncertainty_us);
+        double unc = (double)a->uncertainty_us +
+                     f * ((double)b->uncertainty_us - (double)a->uncertainty_us);
         *utc_lo = (int64_t)(mid - unc);
         *utc_hi = (int64_t)(mid + unc);
         return true;
@@ -1722,9 +1722,9 @@ bool drift_finalize_fallback(int64_t now_us)
     /* spec §12.6: evidence whose newest reference is older than the
      * session-end envelope is not a "final session estimate" — it is
      * an aged observation and must not be persisted. The envelope is
-     * wider than the live-window gate because OUT declaration itself
-     * takes ~125 s of quiet plus up to one flush period of pre-pause
-     * staleness; the normal session-end band reaches ~215 s.         */
+     * wider than the live-window gate because post-beacon summary
+     * writes (EVE/CSL/PLD/SAD) reset the 125 s quiet timer before the
+     * 2 quiet rounds complete, so the tail reaches ~300 s.           */
     if (cand.ref_mono_us > now_us ||
         now_us - cand.ref_mono_us > DRIFT_FIN_REF_MAX_US) {
         drift_jrn("fallback", "\"e\":\"ref_stale\",\"age_us\":%lld",

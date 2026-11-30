@@ -1016,6 +1016,73 @@ static void test_drift(void)
           "best-effort anchor maps with widened interval");
     drift_reset();
 
+    /* Decreasing anchor uncertainty (b->uncertainty_us < a->uncertainty_us)
+     * must interpolate linearly without uint32_t underflow wrapping.   */
+    const int64_t Udec = 1700000000LL * 1000000LL;
+    drift_test_anchor(100LL * 1000000, Udec + 100LL * 1000000, 45000, 60);
+    drift_test_anchor(400LL * 1000000, Udec + 400LL * 1000000, 25000, 60);
+    for (int i = 0; i <= 4; i++) {
+        int64_t mono = (100LL + i * 75LL) * 1000000;
+        int64_t want_mid = Udec + mono;
+        int64_t want_half = 45000 - i * 5000;
+        CHECK(drift_map_utc(mono, &lo, &hi) && hi >= lo,
+              "decreasing-RTT anchor maps to ordered interval");
+        int64_t mid = (lo + hi) / 2;
+        int64_t half = (hi - lo) / 2;
+        CHECK(mid >= want_mid - 2 && mid <= want_mid + 2,
+              "decreasing-RTT anchor midpoint matches linear interp");
+        CHECK(half >= want_half - 2 && half <= want_half + 2,
+              "decreasing-RTT anchor half-width does not underflow");
+    }
+
+    /* Duplicate mono_us pair must not divide by zero in drift_map_utc.  */
+    drift_reset();
+    drift_test_anchor(500LL * 1000000, Udec + 500LL * 1000000, 30000, 61);
+    drift_test_anchor(500LL * 1000000, Udec + 500LL * 1000000, 20000, 61);
+    CHECK(drift_map_utc(500LL * 1000000, &lo, &hi) &&
+          lo == Udec + 500LL * 1000000 - 30000 &&
+          hi == Udec + 500LL * 1000000 + 30000,
+          "equal-mono anchor pair returns finite anchor bounds");
+
+    /* Estimator window inside a decreasing-RTT pair stays tight.        */
+    drift_reset();
+    drift_test_anchor(100LL * 1000000, Udec + 100LL * 1000000, 45000, 62);
+    drift_test_anchor(400LL * 1000000, Udec + 400LL * 1000000, 25000, 62);
+    {
+        char ts_dec[32];
+        const int64_t Ddec = 100;
+        fmt_stamp((Udec / 1000000) + 140 + Ddec, ts_dec);
+        ezs_entry_t dec_fs[1];
+        dec_fs[0] = mk("20240103_220000_BRP.edf", 4096, ts_dec, false);
+        drift_session_t s_dec;
+        drift_sess_begin(&s_dec, 0, 0);
+        memcpy(s_dec.day, "20240103", sizeof(s_dec.day));
+        cat_init();
+        cat_diff_t df_dec;
+        cat_feed_day("20240103", dec_fs, 1, 150000000, &df_dec);
+        drift_feed_scan(&s_dec, "20240103", dec_fs, 1, &df_dec,
+                        150000000, 150050000);
+        cat_feed_day("20240103", dec_fs, 1, 200000000, &df_dec);
+        drift_feed_scan(&s_dec, "20240103", dec_fs, 1, &df_dec,
+                        200000000, 200100000);
+        int64_t w_dec = Udec + 200300000LL + Ddec * 1000000LL;
+        fmt_stamp(((w_dec / 1000000) / 2) * 2, ts_dec);
+        strcpy(dec_fs[0].timestamp_raw, ts_dec);
+        dec_fs[0].size = 6144;
+        cat_feed_day("20240103", dec_fs, 1, 200550000, &df_dec);
+        drift_feed_scan(&s_dec, "20240103", dec_fs, 1, &df_dec,
+                        200550000, 200650000);
+        drift_sess_eval(&s_dec, 201000000);
+        CHECK(s_dec.est_bound_valid,
+              "decreasing-RTT transition produces valid bound");
+        CHECK(s_dec.off_lo_us <= -Ddec * 1000000LL &&
+              s_dec.off_hi_us >= -Ddec * 1000000LL,
+              "decreasing-RTT transition bound contains offset");
+        CHECK(s_dec.off_hi_us - s_dec.off_lo_us < 4000000LL,
+              "decreasing-RTT transition bound stays tight (<4 s)");
+    }
+    drift_reset();
+
     /* ---- stamp parsing (U4): card rows are space-padded ---- */
     int64_t ms, ms2;
     CHECK(drift_stamp_parse("2026- 9-30   14: 9:52", &ms), "stamp parse");
@@ -2101,7 +2168,7 @@ static void test_update6(void)
     int64_t want_half = (ls->off_hi_us - ls->off_lo_us) / 2000;
     CHECK(drift_finalize_fallback(now + 200000000),
           "session-tail evidence saves inside the OUT envelope");
-    CHECK(!drift_finalize_fallback(now + 250000000),
+    CHECK(!drift_finalize_fallback(now + DRIFT_FIN_REF_MAX_US + 10000000),
           "genuinely aged reference is never saved (§12.6)");
     CHECK(drift_finalize_fallback(now),
           "wider final estimate still saves");
@@ -2111,6 +2178,13 @@ static void test_update6(void)
     int64_t fb_ref = fbr.reference_at_ms;
     int64_t saved_lo = ls->off_lo_us, saved_hi = ls->off_hi_us;
     int64_t ref = ls->ref_mono_us, aligned_mid = mid / 1000 * 1000;
+    ls->off_lo_us = aligned_mid - 1300000;
+    ls->off_hi_us = aligned_mid + 1300000;
+    CHECK(drift_finalize_fallback(ref + 295000000),
+          "295 s post-beacon OUT delay saves inside 360 s envelope");
+    CHECK(drift_fallback_view(&fbr) && fbr.reference_at_ms == fb_ref &&
+          fbr.ref_mono_us == ref,
+          "295 s finalize preserves the actual measurement reference");
     ls->off_lo_us = aligned_mid - 1800000;
     ls->off_hi_us = aligned_mid + 1800000;
     CHECK(drift_select(ref + DRIFT_CUR_REF_MAX_US, &sel) &&
@@ -2118,7 +2192,7 @@ static void test_update6(void)
     CHECK(drift_select(ref + DRIFT_CUR_REF_MAX_US + 1, &sel) &&
           !sel.cur_fresh, "finalize allowance does not extend live freshness");
     CHECK(drift_finalize_fallback(ref + DRIFT_FIN_REF_MAX_US),
-          "final reference exactly 240 s old is accepted");
+          "final reference exactly 360 s old is accepted");
     CHECK(drift_fallback_view(&fbr) && fbr.reference_at_ms == fb_ref &&
           fbr.ref_mono_us == ref,
           "delayed finalize preserves the actual measurement reference");
@@ -2126,7 +2200,7 @@ static void test_update6(void)
     drift_sot_t saved_fb = fbr;
     CHECK(drift_fallback_view(&saved_fb), "snapshot committed fallback");
     CHECK(!drift_finalize_fallback(ref + DRIFT_FIN_REF_MAX_US + 1),
-          "final reference just beyond 240 s is rejected");
+          "final reference just beyond 360 s is rejected");
     CHECK(!drift_finalize_fallback(ref - 1),
           "future measurement reference is rejected");
     CHECK(drift_fallback_view(&fbr) &&
