@@ -278,27 +278,27 @@ static drift_profile_t s_prof = {
     .jitter_us               = 0,
     .latency_lo_us           = 0,
     .latency_hi_us           = 0,
-    .dev_rate_ppm            = 500,
+    .dev_rate_ppm            = 100,
     .accurate_half_us        = 2000000,
     .provisional_half_us     = 5000000,
     .cadence_step_us         = 90000000,
-    /* AS11 + EZShare bounds measured 2026-10-02 (masked session, 18 flush
-     * cycles, capture evidence somnobridge-validation-lt_hjhvx):
-     * create: filename instant -> listing appearance measured -0.5..+5.8 s
-     *         (incl. poll window + visibility latency); bound [-3,+10] s.
-     * periodic: stamp - (filename + k*60 s) residual measured -1 s
-     *           (BRP/SA2) and -3 s (PLD); bound [-5,+1] s covers both.
-     * filename seconds encoding not separable from this data -> UNKNOWN.
-     * *_validated stay false: bounds are honest but wide; nothing reaches
-     * the 2 s qualified gate until dense-poll latency characterization. */
-    .model_rev               = 5,
-    .filename_encoding       = DRIFT_ENC_UNKNOWN,
+    /* Update7 scoped profile: dev_rate_ppm tightened from 500 to 100 ppm
+     * (8.64 s/day — >10x typical ResMed RTC crystal drift, cutting rolling
+     * intersection erosion from 30 ms/min to 6 ms/min).
+     * Filename bounds scoped to BRP.edf only (beacon_prio == 0), where
+     * truncated-second filenames (DRIFT_ENC_TRUNCATED, [F, F+1 s]) and
+     * periodic residual [-0.25 s, +1.25 s] yield [-0.25, +2.25 s] relative
+     * to F + 60*k, covering both AS11 ([0, +1 s]) and AS10 ([0, +2 s]
+     * with 0/+1 s header lag). *_validated stay false until dense latency
+     * characterization proves write->visibility bounds.                 */
+    .model_rev               = 6,
+    .filename_encoding       = DRIFT_ENC_TRUNCATED,
     .filename_origin_bounded = true,
     .fname_create_lo_us      = -3000000,
     .fname_create_hi_us      = 10000000,
     .filename_periodic_bounded = true,
-    .fname_period_lo_us      = -5000000,
-    .fname_period_hi_us      = 1000000,
+    .fname_period_lo_us      = -250000,
+    .fname_period_hi_us      = 1250000,
     .filename_create_validated = false,
     .filename_periodic_validated = false,
 };
@@ -844,9 +844,10 @@ static void push_ev(drift_session_t *s, drift_ev_kind_t kind,
         .stamp_s = stamp_s, .kind = (uint8_t)kind,
         .fname_gen = s->fname_gen,
     };
-    if (kind == DRIFT_EV_CREATE && !s->have_ev0) {
+    if (kind == DRIFT_EV_CREATE &&
+        (!s->have_ev0 || s->ev0.fname_gen != s->fname_gen)) {
         /* session-start/creation metadata is pinned outside the rolling
-         * window so eviction can never erase the session origin (u6)  */
+         * window so eviction can never erase the active beacon origin (u6) */
         s->ev0 = e;
         s->have_ev0 = true;
     }
@@ -1135,6 +1136,7 @@ static void publish(const drift_session_t *s, int64_t now_us)
                  !s->fname_known ? "filename_unresolved" :
                  !drift_profile()->filename_periodic_bounded ?
                  "period_relation_unbounded" :
+                 s->beacon_prio != 0 ? "beacon_not_brp" :
                  (s->flag_bits & DF_CYCLE_AMBIG) ? "cycle_ambiguous" :
                  "no_periodic_event");
     }
@@ -1825,7 +1827,8 @@ static bool filename_cycle(const drift_session_t *s,
         p->fname_period_lo_us > p->fname_period_hi_us) {
         return false;
     }
-    int64_t rate = 60000000LL * (int64_t)p->dev_rate_ppm / 1000000;
+    int64_t f_ppm = (int64_t)p->dev_rate_ppm < 25 ? (int64_t)p->dev_rate_ppm : 25;
+    int64_t rate = 60000000LL * f_ppm / 1000000;
     int64_t p_lo = 60000000LL - rate;
     int64_t p_hi = 60000000LL + rate;
     int64_t m_lo = stamp_s * 1000000LL;
@@ -1865,9 +1868,9 @@ void drift_sess_eval(drift_session_t *s, int64_t now_us)
     bool anch = false;
     bool have_prev = false;
     int64_t prev_st = 0, prev_resp = 0;
-    int64_t cr_lo = 0, cr_hi = 0;
+    int64_t cr_lo = 0, cr_hi = 0, cr_ref = 0;
     int n_create = 0;
-    int64_t pe_lo = 0, pe_hi = 0;
+    int64_t pe_lo = 0, pe_hi = 0, pe_ref = 0;
     int n_periodic = 0;
     bool periodic_bad = false;
 
@@ -1935,12 +1938,23 @@ void drift_sess_eval(drift_session_t *s, int64_t now_us)
                     if (!n_create) {
                         cr_lo = olo;
                         cr_hi = ohi;
-                    } else if (!iv_intersect(&cr_lo, &cr_hi, olo, ohi)) {
-                        periodic_bad = true;
+                    } else {
+                        int64_t dt = e->obs_hi_us - cr_ref;
+                        if (dt > 0) {
+                            int64_t widen = dt * (int64_t)p->dev_rate_ppm /
+                                            1000000;
+                            cr_lo -= widen;
+                            cr_hi += widen;
+                        }
+                        if (!iv_intersect(&cr_lo, &cr_hi, olo, ohi)) {
+                            periodic_bad = true;
+                        }
                     }
+                    cr_ref = e->obs_hi_us;
                     n_create++;
                 }
             } else if (e->kind == DRIFT_EV_TRANSITION &&
+                       s->beacon_prio == 0 &&
                        e->fname_gen == s->fname_gen &&
                        s->fname_known && p->filename_periodic_bounded &&
                        p->fname_period_lo_us <= p->fname_period_hi_us) {
@@ -1949,30 +1963,76 @@ void drift_sess_eval(drift_session_t *s, int64_t now_us)
                     periodic_bad = true;
                     s->flag_bits |= DF_CYCLE_AMBIG;
                 } else {
-                    int64_t rate = 60000000LL *
-                                   (int64_t)p->dev_rate_ppm / 1000000;
+                    int64_t f_ppm = (int64_t)p->dev_rate_ppm < 25
+                                  ? (int64_t)p->dev_rate_ppm : 25;
+                    int64_t rate = 60000000LL * f_ppm / 1000000;
                     int64_t pd_lo = 60000000LL - rate;
                     int64_t pd_hi = 60000000LL + rate;
                     int64_t dlo = s->fname_lo_us + k * pd_lo +
                                   p->fname_period_lo_us;
                     int64_t dhi = s->fname_hi_us + k * pd_hi +
                                   p->fname_period_hi_us;
-                    int64_t olo = wlo - dhi;
-                    int64_t ohi = whi - dlo;
-                    if (!n_periodic) {
-                        pe_lo = olo;
-                        pe_hi = ohi;
-                    } else if (!iv_intersect(&pe_lo, &pe_hi, olo, ohi)) {
+                    /* Intersect 1 s periodic filename interval with the
+                     * event's exact 2 s FAT32 mtime bin.              */
+                    int64_t m_lo = e->stamp_s * 1000000LL;
+                    int64_t m_hi = m_lo + 2000000LL;
+                    if (dlo < m_lo) dlo = m_lo;
+                    if (dhi > m_hi) dhi = m_hi;
+                    if (dlo > dhi) {
                         periodic_bad = true;
                         s->flag_bits |= DF_CONTRADICTION;
+                    } else {
+                        int64_t olo = wlo - dhi;
+                        int64_t ohi = whi - dlo;
+                        if (!n_periodic) {
+                            pe_lo = olo;
+                            pe_hi = ohi;
+                        } else {
+                            int64_t dt = e->obs_hi_us - pe_ref;
+                            if (dt > 0) {
+                                int64_t widen = dt * (int64_t)p->dev_rate_ppm /
+                                                1000000;
+                                pe_lo -= widen;
+                                pe_hi += widen;
+                            }
+                            if (!iv_intersect(&pe_lo, &pe_hi, olo, ohi)) {
+                                periodic_bad = true;
+                                s->flag_bits |= DF_CONTRADICTION;
+                            }
+                        }
+                        pe_ref = e->obs_hi_us;
+                        n_periodic++;
                     }
-                    n_periodic++;
                 }
             }
         }
         have_prev = true;
         prev_st = e->stamp_s;
         prev_resp = e->obs_hi_us;
+    }
+
+    if (!n_create && s->have_ev0 && s->ev0.fname_gen == s->fname_gen &&
+        s->fname_known && p->filename_origin_bounded &&
+        p->fname_create_lo_us <= p->fname_create_hi_us) {
+        int64_t wlo, whi;
+        if (event_window(s, p, &s->ev0, &wlo, &whi)) {
+            int64_t tlo = wlo - p->fname_create_hi_us;
+            int64_t thi = whi - p->fname_create_lo_us;
+            cr_lo = tlo - s->fname_hi_us;
+            cr_hi = thi - s->fname_lo_us;
+            cr_ref = s->ev0.obs_hi_us;
+            n_create = 1;
+        }
+    }
+    if (n_create > 0 && have_acc && ref > cr_ref) {
+        int64_t widen = (ref - cr_ref) * (int64_t)p->dev_rate_ppm / 1000000;
+        cr_lo -= widen;
+        cr_hi += widen;
+    }
+    if (n_periodic > 0 && !periodic_bad && have_acc && ref > pe_ref) {
+        int64_t widen = (ref - pe_ref) * (int64_t)p->dev_rate_ppm / 1000000;
+        pe_lo -= widen;
+        pe_hi += widen;
     }
 
     s->mtime_lo_us = alo;

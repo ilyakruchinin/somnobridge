@@ -1827,6 +1827,128 @@ static void test_update3(void)
               "migrated SOT serializes as v2");
     }
 
+    /* Update-7 default profile: dev_rate_ppm == 100, BRP odd-second
+     * filename_periodic intersected with FAT32 mtime beats the ±1 s
+     * quantization floor on both AS11 and AS10 (+1 s lag), while
+     * non-BRP beacons (PLD) are skipped cleanly with beacon_not_brp.
+     * Pinned ev0 creation evidence also survives rolling eviction. */
+    drift_profile_set(&base);
+    CHECK(base.dev_rate_ppm == 100 && base.model_rev == 6 &&
+          base.filename_encoding == DRIFT_ENC_TRUNCATED,
+          "default profile reflects update-7 accuracy settings");
+    {
+        drift_reset();
+        drift_timezone_set("UTC0", true);
+        drift_test_anchor(0, F, 1000, 23);
+        drift_test_anchor(900LL * 1000 * 1000, F + 900LL * 1000 * 1000,
+                          1000, 23);
+
+        /* Case A: AS11 odd-second BRP (22:00:03), flush at true 63.3 s
+         * -> FAT stamp truncated to even second 62 (22:01:02).       */
+        drift_session_t s;
+        drift_sess_begin(&s, 0, 0);
+        memcpy(s.day, "20240103", sizeof(s.day));
+        cat_init();
+        fmt_stamp(F / 1000000 + 2, ts);
+        ezs_entry_t brp[1] = {
+            mk("20240103_220003_BRP.edf", 4096, ts, false)
+        };
+        cat_feed_day("20240103", brp, 1, 10000000, &df);
+        drift_feed_scan(&s, "20240103", brp, 1, &df, 10000000, 10050000);
+        feed_quiet("20240103", brp, 1, &df, 63200000, 63250000, &s);
+        fmt_stamp(F / 1000000 + 62, ts);
+        strcpy(brp[0].timestamp_raw, ts);
+        brp[0].size = 6144;
+        cat_feed_day("20240103", brp, 1, 63400000, &df);
+        drift_feed_scan(&s, "20240103", brp, 1, &df, 63400000, 63450000);
+        drift_sess_eval(&s, 63500000);
+        CHECK(s.periodic_cycle_valid, "AS11 odd-second BRP periodic valid");
+        CHECK(s.preferred_source == DRIFT_SRC_FNAME_PERIODIC,
+              "BRP mtime ∩ fname_periodic beats mtime width");
+        CHECK(s.off_lo_us <= 0 && s.off_hi_us >= 0,
+              "AS11 narrowed BRP bound contains true offset");
+        CHECK((s.off_hi_us - s.off_lo_us) / 2000 < 1000,
+              "AS11 odd-second BRP breaks the +-1000 ms FAT floor");
+
+        /* Case B: AS10 odd-second BRP (22:00:03) with +1 s flush lag:
+         * flush at true 64.2 s -> FAT stamp 64 (22:01:04).           */
+        drift_sess_begin(&s, 0, 0);
+        memcpy(s.day, "20240103", sizeof(s.day));
+        cat_init();
+        fmt_stamp(F / 1000000 + 2, ts);
+        brp[0] = mk("20240103_220003_BRP.edf", 4096, ts, false);
+        cat_feed_day("20240103", brp, 1, 10000000, &df);
+        drift_feed_scan(&s, "20240103", brp, 1, &df, 10000000, 10050000);
+        feed_quiet("20240103", brp, 1, &df, 64100000, 64150000, &s);
+        fmt_stamp(F / 1000000 + 64, ts);
+        strcpy(brp[0].timestamp_raw, ts);
+        brp[0].size = 6144;
+        cat_feed_day("20240103", brp, 1, 64300000, &df);
+        drift_feed_scan(&s, "20240103", brp, 1, &df, 64300000, 64350000);
+        drift_sess_eval(&s, 64400000);
+        CHECK(s.periodic_cycle_valid, "AS10 +1s lag BRP periodic valid");
+        CHECK(s.off_lo_us <= 0 && s.off_hi_us >= 0,
+              "AS10 narrowed BRP bound contains true offset");
+        CHECK((s.off_hi_us - s.off_lo_us) / 2000 < 1000,
+              "AS10 odd-second BRP breaks the +-1000 ms FAT floor");
+
+        /* Case C: non-BRP (PLD) beacon does not apply BRP periodic bounds */
+        drift_sess_begin(&s, 0, 0);
+        memcpy(s.day, "20240103", sizeof(s.day));
+        cat_init();
+        fmt_stamp(F / 1000000 + 2, ts);
+        ezs_entry_t pld[1] = {
+            mk("20240103_220003_PLD.edf", 4096, ts, false)
+        };
+        cat_feed_day("20240103", pld, 1, 10000000, &df);
+        drift_feed_scan(&s, "20240103", pld, 1, &df, 10000000, 10050000);
+        feed_quiet("20240103", pld, 1, &df, 60000000, 60050000, &s);
+        fmt_stamp(F / 1000000 + 60, ts);
+        strcpy(pld[0].timestamp_raw, ts);
+        cat_feed_day("20240103", pld, 1, 60300000, &df);
+        drift_feed_scan(&s, "20240103", pld, 1, &df, 60300000, 60350000);
+        drift_sess_eval(&s, 60400000);
+        drift_record_t rec_pld;
+        CHECK(!s.periodic_cycle_valid && s.preferred_source == DRIFT_SRC_MTIME,
+              "non-BRP beacon skips BRP periodic bounds");
+        CHECK(drift_pub_get(&rec_pld) && !rec_pld.candidates[2].available &&
+              !strcmp(rec_pld.candidates[2].reason, "beacon_not_brp"),
+              "non-BRP beacon reports beacon_not_brp reason");
+
+        /* Case D: pinned s->ev0 survives rolling eviction past DRIFT_EV_CAP */
+        drift_test_anchor(3600LL * 1000 * 1000,
+                          F + 3600LL * 1000 * 1000, 1000, 23);
+        drift_sess_begin(&s, 0, 0);
+        memcpy(s.day, "20240103", sizeof(s.day));
+        cat_init();
+        cat_feed_day("20240103", NULL, 0, 100000, &df);
+        drift_feed_scan(&s, "20240103", NULL, 0, &df, 100000, 150000);
+        fmt_stamp(F / 1000000, ts);
+        brp[0] = mk("20240103_220000_BRP.edf", 4096, ts, false);
+        cat_feed_day("20240103", brp, 1, 500000, &df);
+        CHECK(drift_feed_scan(&s, "20240103", brp, 1, &df, 500000, 550000) == 1,
+              "ev0 creation event fed");
+        for (int i = 1; i <= DRIFT_EV_CAP + 5; i++) {
+            int64_t rq = (int64_t)i * 60000000LL;
+            feed_quiet("20240103", brp, 1, &df, rq - 200000, rq, &s);
+            fmt_stamp(F / 1000000 + i * 60, ts);
+            strcpy(brp[0].timestamp_raw, ts);
+            brp[0].size = 4096 + i * 512;
+            cat_feed_day("20240103", brp, 1, rq + 200000, &df);
+            drift_feed_scan(&s, "20240103", brp, 1, &df,
+                            rq + 200000, rq + 250000);
+        }
+        int64_t eval_t = (int64_t)(DRIFT_EV_CAP + 5) * 60000000LL + 300000LL;
+        drift_sess_eval(&s, eval_t);
+        drift_record_t rec_ev0;
+        CHECK(s.ev_dropped == 6 && s.n_create_ev == 1,
+              "pinned ev0 still produces creation candidate after eviction");
+        CHECK(s.create_lo_us <= 0 && s.create_hi_us >= 0,
+              "post-eviction ev0 creation interval contains true offset");
+        CHECK(drift_pub_get(&rec_ev0) && rec_ev0.candidates[1].available,
+              "post-eviction creation candidate stays published");
+    }
+
     drift_timezone_set("UTC0", true);
     drift_profile_set(&base);
 }
@@ -1988,7 +2110,7 @@ static void test_update4(void)
     good.rsv1[0] = DRIFT_CACHE_ASSUMED_ZERO;
     good.rsv1[1] = DRIFT_VIS_BOUNDED;
     good.stale = 0;
-    good.encoding = DRIFT_ENC_UNKNOWN;
+    good.encoding = wider.filename_encoding;
     good.latency_hi_us = 500000;
     good.rate_ppm = 50;
     good.fname_lo_us = (int32_t)wider.fname_create_lo_us;
@@ -2535,6 +2657,28 @@ static void test_phase(void)
     int64_t m0 = p.mark_us;
     sim_run(&p, &now, now + 70000000);
     CHECK(p.mark_us > m0, "prediction keeps moving with the card phase");
+
+    /* PH_REFINE2 symmetric vernier shift rotates 0 -> 1 -> 2 -> 0 across
+     * consecutive brackets (-160 ms, 0, +160 ms) while covering [pred]. */
+    int seen_shifts[3] = {0, 0, 0};
+    uint32_t m_before = p.n_misses;
+    for (int cyc = 0; cyc < 3; cyc++) {
+        uint8_t si = (uint8_t)(p.shift_idx % 3);
+        int64_t expected_shift = si == 0 ? -160000 : (si == 1 ? 0 : 160000);
+        p.armed = false;
+        int64_t pre_arm = p.pred_lo_us - 500000 - sim_svc_us / 2 + expected_shift - 10;
+        if (now < pre_arm) {
+            sim_run(&p, &now, pre_arm);
+        }
+        phase_due(&p, now, sim_svc_us, &due, &gap);
+        CHECK(due == pre_arm + 10 || p.armed,
+              "refine2 arm/grid honors symmetric vernier shift");
+        seen_shifts[si]++;
+        sim_run(&p, &now, now + 62000000);
+    }
+    CHECK(seen_shifts[0] && seen_shifts[1] && seen_shifts[2],
+          "refine2 rotates through all three vernier offsets");
+    CHECK(p.n_misses == m_before, "vernier shift causes zero misses");
 
     /* coverage needing more than the pull cap falls back explicitly —
      * never a silently truncated edge                                 */

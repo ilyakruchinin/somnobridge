@@ -358,8 +358,10 @@ static bool fit_add(phase_t *p, int64_t lo, int64_t hi)
 
 static int64_t grid_shift(const phase_t *p)
 {
+    static const int64_t s_ref2[3] = { -160000, 0, 160000 };
     if (p->st == PH_VERNIER) return 400000;
     if (p->st == PH_REFINE)  return 200000 * (p->shift_idx + 1);
+    if (p->st == PH_REFINE2) return s_ref2[p->shift_idx % 3];
     return 0;
 }
 
@@ -601,14 +603,16 @@ void phase_obs(phase_t *p, int64_t req_us, int64_t resp_us,
                  * polling the REFINE grid around each next-cycle
                  * prediction instead of coarsening to MAINTAIN.      */
                 p->st = PH_REFINE2;
+                p->shift_idx = 0;
             } else {
                 p->shift_idx++;
             }
             break;
         case PH_REFINE2:
-            /* stay: the rolling estimator needs fresh brackets for the
-             * full therapy duration; misses route through the miss
-             * path (widen + reacquire) like every other state.        */
+            /* Rotate a symmetric sub-500 ms vernier offset across
+             * consecutive cycles so brackets intersect finer than
+             * the grid spacing with zero extra requests.             */
+            p->shift_idx = (p->shift_idx + 1) % 3;
             break;
         case PH_MAINTAIN:
             if (p->cfg.refine &&
