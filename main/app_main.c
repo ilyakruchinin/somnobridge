@@ -48,6 +48,7 @@ volatile bool portal_saved_flag;
  * portal_saved_flag but the app is not in AP mode, so the loop below
  * re-enters STA directly instead of leaving setup first.            */
 volatile bool ble_cfg_saved_flag;
+volatile bool ble_tz_updated_flag;
 
 /* ---------------- LCD status UI (landscape 240x135) ---------------- */
 
@@ -357,7 +358,7 @@ void app_main(void)
     sp_settings_t cfg;
     bool provisioned = err == ESP_OK && settings_load(&cfg) == ESP_OK &&
                        cfg.magic_valid;
-    drift_timezone_set(cfg.as10_tz, cfg.timezone_confirmed);
+    drift_clock_set(cfg.as10_tz, cfg.timezone_confirmed, cfg.mtime_local != 0);
     if (provisioned) {
         board_backlight_set(cfg.lcd_brightness);
     }
@@ -529,7 +530,8 @@ void app_main(void)
         if (ble_cfg_saved_flag) {
             ble_cfg_saved_flag = false;
             if (settings_load(&cfg) == ESP_OK && cfg.magic_valid) {
-                drift_timezone_set(cfg.as10_tz, cfg.timezone_confirmed);
+                drift_clock_set(cfg.as10_tz, cfg.timezone_confirmed,
+                                cfg.mtime_local != 0);
                 board_backlight_set(cfg.lcd_brightness);
                 if (netw_mode() != NETW_MODE_AP) {
                     ui_notice("SAVED - JOINING", UI_GREEN, 10);
@@ -539,11 +541,26 @@ void app_main(void)
             }
         }
 
+        if (ble_tz_updated_flag) {
+            ble_tz_updated_flag = false;
+            char rule[24];
+            bool ml = false;
+            if (drift_timezone_copy(rule, sizeof(rule), &ml) && ml &&
+                settings_load(&cfg) == ESP_OK && cfg.magic_valid &&
+                cfg.mtime_local &&
+                (strcmp(cfg.as10_tz, rule) != 0 || !cfg.timezone_confirmed)) {
+                snprintf(cfg.as10_tz, sizeof(cfg.as10_tz), "%s", rule);
+                cfg.timezone_confirmed = 1;
+                (void)settings_save(&cfg);
+            }
+        }
+
         /* portal committed new config -> leave AP, retry STA         */
         if (portal_saved_flag && netw_mode() == NETW_MODE_AP) {
             portal_saved_flag = false;
             if (settings_load(&cfg) == ESP_OK && cfg.magic_valid) {
-                drift_timezone_set(cfg.as10_tz, cfg.timezone_confirmed);
+                drift_clock_set(cfg.as10_tz, cfg.timezone_confirmed,
+                                cfg.mtime_local != 0);
                 board_backlight_set(cfg.lcd_brightness);
                 leave_setup("SAVED - JOINING");
                 netw_enter_sta(&cfg);

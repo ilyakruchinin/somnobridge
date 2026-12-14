@@ -1676,6 +1676,15 @@ static void on_time_request(uint32_t rid, const uint8_t *pl, uint16_t n)
     memcpy(&t1, pl, 8);
     memcpy(&unc, pl + 8, 4);
     memcpy(&epoch, pl + 12, 4);
+    if (n >= 20) {
+        int32_t tz_off_s;
+        memcpy(&tz_off_s, pl + 16, 4);
+        extern volatile bool ble_tz_updated_flag;
+        if (drift_host_tz_note(tz_off_s)) {
+            ESP_LOGI("ble", "host local tz updated: %+ld s", (long)tz_off_s);
+            ble_tz_updated_flag = true;
+        }
+    }
     int64_t m2 = esp_timer_get_time();   /* complete-request receipt  */
 #if !defined(CONFIG_HEAP_POISONING_DISABLED)
     ESP_LOGI("ble", "heap_ck time_req pre-begin: %s",
@@ -1885,17 +1894,19 @@ static void op_get_drift(uint32_t rid, cJSON *args)
 /* app_main watches this like portal_saved_flag but outside AP mode: on a
  * BLE-sourced SET_CONFIG it reloads settings and re-enters STA.        */
 extern volatile bool ble_cfg_saved_flag;
+extern volatile bool ble_tz_updated_flag;
 
 static void op_get_config(uint32_t rid, cJSON *args)
 {
     (void)args;
     sp_settings_t s;
     settings_load(&s);
-    char inner[384];
+    char inner[448];
     snprintf(inner, sizeof(inner),
              "{\"ezshare_ssid\":\"%s\",\"password_set\":%s,"
              "\"allow_open_wifi\":%s,\"bssid_lock\":%s,"
              "\"as10_tz\":\"%s\",\"timezone_confirmed\":%s,"
+             "\"mtime_local\":%s,\"schema\":%u,"
              "\"lcd_brightness\":%u,\"security\":\"%s\"}",
              s.magic_valid ? s.ezshare_ssid : "",
              (s.magic_valid && s.ezshare_password[0]) ? "true" : "false",
@@ -1903,6 +1914,8 @@ static void op_get_config(uint32_t rid, cJSON *args)
              s.bssid_lock ? "true" : "false",
              s.magic_valid ? s.as10_tz : "UTC0",
              s.timezone_confirmed ? "true" : "false",
+             s.mtime_local ? "true" : "false",
+             (unsigned)s.loaded_schema,
              s.lcd_brightness, settings_security_label());
     send_ok(rid, OP_GET_CONFIG, inner);
 }
@@ -1940,6 +1953,9 @@ static void op_set_config(uint32_t rid, cJSON *args)
     }
     if ((v = cJSON_GetObjectItem(args, "timezone_confirmed"))) {
         s.timezone_confirmed = cJSON_IsTrue(v);
+    }
+    if ((v = cJSON_GetObjectItem(args, "mtime_local"))) {
+        s.mtime_local = cJSON_IsTrue(v) ? 1 : 0;
     }
     if ((v = cJSON_GetObjectItem(args, "lcd_brightness")) &&
         cJSON_IsNumber(v)) {

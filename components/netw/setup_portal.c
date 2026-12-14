@@ -392,7 +392,7 @@ static const char INDEX_HTML[] =
 /* POSIX TZ sign is inverted (west-positive): UTC+2 -> "UTC-2" */
 "function posix(off){if(!off)return 'UTC0';const s=off>0?'-':'+';"
 "const a=Math.abs(off),h=Math.floor(a/60),m=a%60;"
-"return 'UTC'+s+h+(m?':'+m:'');}"
+"return 'UTC'+s+h+(m?':'+(m<10?'0':'')+m:'');}"
 /* parse a stored fixed-offset POSIX rule -> minutes EAST of UTC */
 "function parseTz(v){if(v==='UTC0'||v==='GMT0')return 0;"
 "const m=/^[A-Za-z]{3,}([+-])(\\d{1,2})(?::(\\d{1,2}))?$/.exec(v||'');"
@@ -437,7 +437,8 @@ static const char INDEX_HTML[] =
 ".finally(()=>{b.disabled=false;b.textContent='Scan networks';});}"
 "function save(){"
 "const b={ezshare_ssid:$('ssid').value.trim(),allow_open_wifi:$('open').checked,"
-"as10_tz:MACH==='as11'?$('tz').value:'UTC0',"
+"mtime_local:MACH==='as10',"
+"as10_tz:MACH==='as11'?$('tz').value:posix(-new Date().getTimezoneOffset()),"
 "timezone_confirmed:true,lcd_brightness:+$('bright').value};"
 "if($('pass').value)b.ezshare_password=$('pass').value;"
 "if($('open').checked)b.clear_password=true;"
@@ -460,7 +461,7 @@ static const char INDEX_HTML[] =
 "$('bright').value=j.lcd_brightness||30;"
 "$('bv').textContent='('+$('bright').value+'%)';"
 "const cur=j.as10_tz||'UTC0';fillTz(cur);"
-"pick(parseTz(cur)===0?'as10':'as11');pwState();doScan();});"
+"pick((typeof j.mtime_local==='boolean'&&(j.schema||0)>=2)?(j.mtime_local?'as10':'as11'):(parseTz(cur)===0?'as10':'as11'));pwState();doScan();});"
 "$('bright').addEventListener('input',()=>$('bv').textContent='('+$('bright').value+'%)');"
 "$('open').addEventListener('change',pwState);"
 "</script></body></html>";
@@ -537,12 +538,13 @@ static esp_err_t on_get_config(httpd_req_t *r)
     }
     sp_settings_t s;
     settings_load(&s);
-    char json[448];
+    char json[512];
     snprintf(json, sizeof(json),
              "{\"ok\":true,\"csrf\":\"%s\",\"ezshare_ssid\":\"%s\","
              "\"password_set\":%s,"
              "\"allow_open_wifi\":%s,\"bssid_lock\":%s,"
              "\"as10_tz\":\"%s\",\"timezone_confirmed\":%s,"
+             "\"mtime_local\":%s,\"schema\":%u,"
              "\"lcd_brightness\":%u,\"security\":\"%s\"}",
              s_csrf,
              s.magic_valid ? s.ezshare_ssid : "",
@@ -551,6 +553,8 @@ static esp_err_t on_get_config(httpd_req_t *r)
              s.bssid_lock ? "true" : "false",
              s.magic_valid ? s.as10_tz : "UTC0",
              s.timezone_confirmed ? "true" : "false",
+             s.mtime_local ? "true" : "false",
+             (unsigned)s.loaded_schema,
              s.lcd_brightness, settings_security_label());
     return send_json(r, 200, json);
 }
@@ -597,6 +601,9 @@ static esp_err_t on_post_config(httpd_req_t *r)
     }
     if ((v = cJSON_GetObjectItem(j, "timezone_confirmed"))) {
         s.timezone_confirmed = cJSON_IsTrue(v);
+    }
+    if ((v = cJSON_GetObjectItem(j, "mtime_local"))) {
+        s.mtime_local = cJSON_IsTrue(v) ? 1 : 0;
     }
     if ((v = cJSON_GetObjectItem(j, "lcd_brightness")) &&
         cJSON_IsNumber(v)) {

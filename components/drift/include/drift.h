@@ -602,6 +602,13 @@ bool      drift_finalize_fallback(int64_t now_us);
 /* Confirmed fixed POSIX-style timezone for filename interpretation —
  * e.g. UTC0 or AEST-10. Complex DST rules remain unresolved.          */
 void      drift_timezone_set(const char *rule, bool confirmed);
+/* Clock model configuration: AS11 writes UTC mtimes (mtime_local=false),
+ * AS10 writes local mtimes (mtime_local=true, shifted by the fixed TZ). */
+void      drift_clock_set(const char *rule, bool confirmed, bool mtime_local);
+/* Live local-offset note from host peer (seconds east of UTC). Applied
+ * only when mtime_local is active; returns true when the TZ changed.   */
+bool      drift_host_tz_note(int32_t local_off_s);
+bool      drift_timezone_copy(char *out, size_t cap, bool *mtime_local_out);
 const char *drift_source_name(uint8_t source);
 const char *drift_quality_name(uint8_t quality);
 

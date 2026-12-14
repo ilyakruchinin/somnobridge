@@ -20,7 +20,7 @@
 extern "C" {
 #endif
 
-#define SP_SETTINGS_SCHEMA   1
+#define SP_SETTINGS_SCHEMA   2
 #define SP_SETTINGS_TZ_MAX   96
 
 typedef enum {
@@ -46,6 +46,8 @@ typedef struct {
     uint8_t  timezone_confirmed;
 
     uint8_t  lcd_brightness;            /* 1..100, initial 30            */
+    uint8_t  mtime_local;               /* 0=UTC mtime (AS11), 1=local (AS10) */
+    uint8_t  loaded_schema;             /* runtime-only: NVS schema loaded    */
 } sp_settings_t;
 
 /**

@@ -466,6 +466,7 @@ static bool s_tz_confirmed;
 static bool s_tz_valid;
 static int32_t s_tz_offset_s;
 static char s_tz_rule[24];
+static bool s_mtime_local;
 static bool s_tz_initialized;
 
 static bool leap_year(int y)
@@ -522,26 +523,90 @@ static bool tz_fixed_offset(const char *rule, int32_t *offset_s)
     return true;
 }
 
-void drift_timezone_set(const char *rule, bool confirmed)
+void drift_clock_set(const char *rule, bool confirmed, bool mtime_local)
 {
-    int32_t off;
+    int32_t off = 0;
     bool valid = tz_fixed_offset(rule, &off);
-    bool changed = s_tz_initialized &&
-                   (confirmed != s_tz_confirmed || valid != s_tz_valid ||
-                   (valid && off != s_tz_offset_s) ||
-                   strncmp(rule ? rule : "", s_tz_rule,
-                           sizeof(s_tz_rule)) != 0);
+    bool mtime_changed = s_tz_initialized && (mtime_local != s_mtime_local);
+    bool tz_changed = s_tz_initialized &&
+                      (confirmed != s_tz_confirmed || valid != s_tz_valid ||
+                      (valid && off != s_tz_offset_s) ||
+                      strncmp(rule ? rule : "", s_tz_rule,
+                              sizeof(s_tz_rule)) != 0);
     s_tz_confirmed = confirmed;
     s_tz_valid = valid;
     s_tz_offset_s = s_tz_valid ? off : 0;
     strncpy(s_tz_rule, rule ? rule : "", sizeof(s_tz_rule) - 1);
     s_tz_rule[sizeof(s_tz_rule) - 1] = '\0';
+    s_mtime_local = mtime_local;
     s_tz_initialized = true;
-    if (changed) {
+    if (mtime_changed || (tz_changed && s_mtime_local)) {
+        /* When FAT mtimes are local (AS10), both mtime and filename bounds
+         * shift with the clock rule, so mark all stored bounds stale. */
+        sot_mark_stale(false);
+    } else if (tz_changed) {
         /* filename-derived SOT depends on the configured clock
          * interpretation; a rule change makes stored bounds stale.   */
         sot_mark_stale(true);
     }
+}
+
+void drift_timezone_set(const char *rule, bool confirmed)
+{
+    drift_clock_set(rule, confirmed, false);
+}
+
+bool drift_host_tz_note(int32_t local_off_s)
+{
+    if (!s_mtime_local) {
+        return false;
+    }
+    if (local_off_s < -12 * 3600 || local_off_s > 14 * 3600 ||
+        (local_off_s % 60) != 0) {
+        return false;
+    }
+    char rule[24];
+    if (local_off_s == 0) {
+        snprintf(rule, sizeof(rule), "UTC0");
+    } else {
+        /* POSIX TZ sign is inverted: seconds east -> negative sign. */
+        char sign = local_off_s > 0 ? '-' : '+';
+        int32_t a = local_off_s < 0 ? -local_off_s : local_off_s;
+        int h = (int)(a / 3600);
+        int m = (int)((a % 3600) / 60);
+        if (m) {
+            snprintf(rule, sizeof(rule), "UTC%c%d:%02d", sign, h, m);
+        } else {
+            snprintf(rule, sizeof(rule), "UTC%c%d", sign, h);
+        }
+    }
+    if (s_tz_confirmed && s_tz_valid && s_tz_offset_s == local_off_s &&
+        strcmp(s_tz_rule, rule) == 0) {
+        return false;
+    }
+    drift_clock_set(rule, true, true);
+    return true;
+}
+
+bool drift_timezone_copy(char *out, size_t cap, bool *mtime_local_out)
+{
+    if (mtime_local_out) {
+        *mtime_local_out = s_mtime_local;
+    }
+    if (out && cap > 0) {
+        copy_bounded(out, cap, s_tz_rule);
+    }
+    return s_tz_rule[0] != '\0';
+}
+
+/* Map FAT32 mtime device seconds into UTC-shaped device seconds. On AS11
+ * FAT32 mtime is already UTC; on AS10 it is local and shifts by s_tz_offset_s. */
+static int64_t stamp_device_utc_s(int64_t stamp_s)
+{
+    if (s_mtime_local && s_tz_confirmed && s_tz_valid) {
+        return stamp_s - (int64_t)s_tz_offset_s;
+    }
+    return stamp_s;
 }
 
 /* Strict numeric filename parser: exactly YYYYMMDD_HHMMSS followed by
@@ -1194,11 +1259,12 @@ static void publish(const drift_session_t *s, int64_t now_us)
         if (event_window(s, p, &e, &wlo, &whi) &&
             drift_map_utc(d->unch_req_us, &alo, &ahi) &&
             drift_map_utc(d->chg_resp_us, &blo, &bhi)) {
+            int64_t st_utc = stamp_device_utc_s(d->stamp_s);
             o->mapped = true;
             o->utc_lo_ms = us_floor_ms(alo);
             o->utc_hi_ms = us_ceil_ms(bhi);
-            o->offset_lo_ms = us_floor_ms(wlo - (d->stamp_s + 2) * 1000000LL);
-            o->offset_hi_ms = us_ceil_ms(whi - d->stamp_s * 1000000LL);
+            o->offset_lo_ms = us_floor_ms(wlo - (st_utc + 2) * 1000000LL);
+            o->offset_hi_ms = us_ceil_ms(whi - st_utc * 1000000LL);
         }
     }
 
@@ -1371,7 +1437,7 @@ static uint64_t assumption_mask(const drift_session_t *s,
     if (!p->latency_lo_us && !p->latency_hi_us) {
         m |= DRIFT_A_IMMEDIATE_VISIBLE;
     }
-    if (s->preferred_source != DRIFT_SRC_MTIME) {
+    if (s->preferred_source != DRIFT_SRC_MTIME || s_mtime_local) {
         m |= DRIFT_A_TZ_FIXED;
     }
     if (s->preferred_source == DRIFT_SRC_FNAME_CREATE &&
@@ -1831,7 +1897,7 @@ static bool filename_cycle(const drift_session_t *s,
     int64_t rate = 60000000LL * f_ppm / 1000000;
     int64_t p_lo = 60000000LL - rate;
     int64_t p_hi = 60000000LL + rate;
-    int64_t m_lo = stamp_s * 1000000LL;
+    int64_t m_lo = stamp_device_utc_s(stamp_s) * 1000000LL;
     int64_t m_hi = m_lo + 2000000LL;
     int found = 0;
     uint32_t k = 0;
@@ -1860,6 +1926,11 @@ void drift_sess_eval(drift_session_t *s, int64_t now_us)
                       DF_TZ_UNRESOLVED | DF_FNAME_ORIGIN |
                       DF_CYCLE_AMBIG | DF_SOURCE_DISAGREE |
                       DF_ANCHOR_BEST);
+
+    if (s->beacon[0]) {
+        s->fname_known = filename_device_interval(s->beacon, &s->fname_lo_us,
+                                                    &s->fname_hi_us);
+    }
 
     bool have_acc = false;
     int64_t alo = 0, ahi = 0, ref = 0;
@@ -1900,8 +1971,9 @@ void drift_sess_eval(drift_session_t *s, int64_t now_us)
             s->flag_bits |= DF_NO_ANCHOR;
         } else {
             anch = true;
-            int64_t lo = wlo - (e->stamp_s + 2) * 1000000LL;
-            int64_t hi = whi - e->stamp_s * 1000000LL;
+            int64_t st_utc = stamp_device_utc_s(e->stamp_s);
+            int64_t lo = wlo - (st_utc + 2) * 1000000LL;
+            int64_t hi = whi - st_utc * 1000000LL;
             if (!have_acc) {
                 alo = lo;
                 ahi = hi;
@@ -1974,7 +2046,7 @@ void drift_sess_eval(drift_session_t *s, int64_t now_us)
                                   p->fname_period_hi_us;
                     /* Intersect 1 s periodic filename interval with the
                      * event's exact 2 s FAT32 mtime bin.              */
-                    int64_t m_lo = e->stamp_s * 1000000LL;
+                    int64_t m_lo = stamp_device_utc_s(e->stamp_s) * 1000000LL;
                     int64_t m_hi = m_lo + 2000000LL;
                     if (dlo < m_lo) dlo = m_lo;
                     if (dhi > m_hi) dhi = m_hi;
@@ -2784,11 +2856,14 @@ int drift_estimate_json(const drift_record_t *r, char *buf, size_t cap)
     if (s_tz_rule[0]) {
         JAPP(buf, cap, o, "\"timezone_rule\":\"");
         json_escape(buf, cap, &o, s_tz_rule);
-        JAPP(buf, cap, o, "\",\"timezone_confirmed\":%s,",
-             s_tz_confirmed ? "true" : "false");
+        JAPP(buf, cap, o, "\",\"timezone_confirmed\":%s,\"mtime_local\":%s,",
+             s_tz_confirmed ? "true" : "false",
+             s_mtime_local ? "true" : "false");
     } else {
         JAPP(buf, cap, o,
-             "\"timezone_rule\":null,\"timezone_confirmed\":false,");
+             "\"timezone_rule\":null,\"timezone_confirmed\":false,"
+             "\"mtime_local\":%s,",
+             s_mtime_local ? "true" : "false");
     }
     emit_ll_or_null(buf, cap, &o, "session_start_true_ms",
                     r->has_point, r->session_start_true_ms);

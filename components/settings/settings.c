@@ -38,6 +38,21 @@ static sp_security_state_t s_sec = SP_SEC_NOT_PROVISIONED;
 /* ---------------- wire format ---------------- */
 
 typedef struct {
+    uint32_t schema;                     /* 1 */
+    uint32_t crc32;                      /* over fields below  */
+
+    char     ezshare_ssid[33];
+    char     ezshare_password[65];
+    uint8_t  allow_open_wifi;
+    uint8_t  ezshare_bssid[6];
+    uint8_t  bssid_lock;
+    uint32_t http_host_ipv4;
+    char     as10_tz[SP_SETTINGS_TZ_MAX + 1];
+    uint8_t  timezone_confirmed;
+    uint8_t  lcd_brightness;
+} settings_blob_v1_t;
+
+typedef struct {
     uint32_t schema;                     /* SP_SETTINGS_SCHEMA */
     uint32_t crc32;                      /* over fields below  */
 
@@ -50,7 +65,8 @@ typedef struct {
     char     as10_tz[SP_SETTINGS_TZ_MAX + 1];
     uint8_t  timezone_confirmed;
     uint8_t  lcd_brightness;
-} settings_blob_t;   /* ~250 bytes; NVS blob, single-commit write */
+    uint8_t  mtime_local;                /* 0=UTC mtime (AS11), 1=local (AS10) */
+} settings_blob_t;   /* ~252 bytes; NVS blob, single-commit write */
 
 /* ---------------- validation (host-testable pure part) ---------------- */
 
@@ -112,6 +128,9 @@ esp_err_t settings_validate(const sp_settings_t *s)
         return ESP_ERR_INVALID_ARG;
     }
     if (s->lcd_brightness < 1 || s->lcd_brightness > 100) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (s->mtime_local > 1) {
         return ESP_ERR_INVALID_ARG;
     }
     /* http_host_ipv4==0 means "use DHCP gateway". Otherwise reject
@@ -250,9 +269,9 @@ const char *settings_security_label(void)
 
 /* ---------------- load / save ---------------- */
 
-static uint32_t blob_crc(const settings_blob_t *b)
+static uint32_t blob_crc_raw(const void *b, size_t sz)
 {
-    return esp_rom_crc32_le(0, (const uint8_t *)b + 8, sizeof(*b) - 8);
+    return esp_rom_crc32_le(0, (const uint8_t *)b + 8, sz - 8);
 }
 
 esp_err_t settings_load(sp_settings_t *out)
@@ -261,30 +280,67 @@ esp_err_t settings_load(sp_settings_t *out)
     if (!s_cfg_handle) {
         return ESP_ERR_INVALID_STATE;
     }
-    settings_blob_t b;
-    size_t len = sizeof(b);
-    esp_err_t err = nvs_get_blob(s_cfg_handle, KEY_SETTINGS, &b, &len);
+    size_t len = 0;
+    esp_err_t err = nvs_get_blob(s_cfg_handle, KEY_SETTINGS, NULL, &len);
     if (err != ESP_OK) {
         return err;
     }
-    if (len != sizeof(b) || b.schema != SP_SETTINGS_SCHEMA ||
-        b.crc32 != blob_crc(&b)) {
-        ESP_LOGW(TAG, "settings blob corrupt/unknown schema");
-        return ESP_ERR_NVS_CORRUPT_KEY_PART;
+    if (len == sizeof(settings_blob_t)) {
+        settings_blob_t b;
+        err = nvs_get_blob(s_cfg_handle, KEY_SETTINGS, &b, &len);
+        if (err != ESP_OK) {
+            return err;
+        }
+        if (len != sizeof(b) || b.schema != SP_SETTINGS_SCHEMA ||
+            b.crc32 != blob_crc_raw(&b, sizeof(b))) {
+            ESP_LOGW(TAG, "settings blob corrupt/unknown schema");
+            return ESP_ERR_NVS_CORRUPT_KEY_PART;
+        }
+        out->schema = b.schema;
+        out->loaded_schema = SP_SETTINGS_SCHEMA;
+        out->magic_valid = 1;
+        memcpy(out->ezshare_ssid, b.ezshare_ssid, sizeof(b.ezshare_ssid));
+        memcpy(out->ezshare_password, b.ezshare_password,
+               sizeof(b.ezshare_password));
+        out->allow_open_wifi = b.allow_open_wifi;
+        memcpy(out->ezshare_bssid, b.ezshare_bssid, 6);
+        out->bssid_lock = b.bssid_lock;
+        out->http_host_ipv4 = b.http_host_ipv4;
+        memcpy(out->as10_tz, b.as10_tz, sizeof(b.as10_tz));
+        out->timezone_confirmed = b.timezone_confirmed;
+        out->lcd_brightness = b.lcd_brightness;
+        out->mtime_local = b.mtime_local ? 1 : 0;
+        return ESP_OK;
     }
-    out->schema = b.schema;
-    out->magic_valid = 1;
-    memcpy(out->ezshare_ssid, b.ezshare_ssid, sizeof(b.ezshare_ssid));
-    memcpy(out->ezshare_password, b.ezshare_password,
-           sizeof(b.ezshare_password));
-    out->allow_open_wifi = b.allow_open_wifi;
-    memcpy(out->ezshare_bssid, b.ezshare_bssid, 6);
-    out->bssid_lock = b.bssid_lock;
-    out->http_host_ipv4 = b.http_host_ipv4;
-    memcpy(out->as10_tz, b.as10_tz, sizeof(b.as10_tz));
-    out->timezone_confirmed = b.timezone_confirmed;
-    out->lcd_brightness = b.lcd_brightness;
-    return ESP_OK;
+    if (len == sizeof(settings_blob_v1_t)) {
+        settings_blob_v1_t b1;
+        err = nvs_get_blob(s_cfg_handle, KEY_SETTINGS, &b1, &len);
+        if (err != ESP_OK) {
+            return err;
+        }
+        if (len != sizeof(b1) || b1.schema != 1 ||
+            b1.crc32 != blob_crc_raw(&b1, sizeof(b1))) {
+            ESP_LOGW(TAG, "settings v1 blob corrupt");
+            return ESP_ERR_NVS_CORRUPT_KEY_PART;
+        }
+        out->schema = SP_SETTINGS_SCHEMA;
+        out->loaded_schema = 1;
+        out->magic_valid = 1;
+        memcpy(out->ezshare_ssid, b1.ezshare_ssid, sizeof(b1.ezshare_ssid));
+        memcpy(out->ezshare_password, b1.ezshare_password,
+               sizeof(b1.ezshare_password));
+        out->allow_open_wifi = b1.allow_open_wifi;
+        memcpy(out->ezshare_bssid, b1.ezshare_bssid, 6);
+        out->bssid_lock = b1.bssid_lock;
+        out->http_host_ipv4 = b1.http_host_ipv4;
+        memcpy(out->as10_tz, b1.as10_tz, sizeof(b1.as10_tz));
+        out->timezone_confirmed = b1.timezone_confirmed;
+        out->lcd_brightness = b1.lcd_brightness;
+        out->mtime_local = 0;
+        return ESP_OK;
+    }
+    ESP_LOGW(TAG, "settings blob corrupt/unknown size %u", (unsigned)len);
+    return ESP_ERR_NVS_CORRUPT_KEY_PART;
 }
 
 esp_err_t settings_save(const sp_settings_t *in)
@@ -308,7 +364,8 @@ esp_err_t settings_save(const sp_settings_t *in)
     memcpy(b.as10_tz, in->as10_tz, sizeof(b.as10_tz));
     b.timezone_confirmed = in->timezone_confirmed;
     b.lcd_brightness = in->lcd_brightness;
-    b.crc32 = blob_crc(&b);
+    b.mtime_local = in->mtime_local ? 1 : 0;
+    b.crc32 = blob_crc_raw(&b, sizeof(b));
 
     /* Power-loss-safe: NVS blob writes are atomic per page; commit before
      * reporting success (spec §4.2). */

@@ -2828,6 +2828,131 @@ static void test_journal(void)
     CHECK(jrn_truncated(), "truncated flag set");
 }
 
+static void test_as10_local_mtime(void)
+{
+    drift_profile_t base = *drift_profile();
+    const int64_t F = 1704319200LL * 1000000LL;  /* 2024-01-03 22:00:00Z */
+    const int64_t DRIFT_US = 36400000LL;         /* +36.4s true RTC slow */
+    char ts[32];
+    cat_diff_t df;
+    drift_session_t s;
+    drift_record_t rec;
+    char jbuf[4096];
+
+    drift_profile_set(&base);
+    drift_reset();
+    nvs_stub_reset();
+    cat_init();
+    drift_sot_invalidate();
+
+    /* 1. AS10 in Chicago CST (UTC+6 = -21600s): both FAT mtime and filename
+     *    are AS10 local (16:00:xx). Expect true +36.4s drift, zero +6h bias. */
+    drift_clock_set("UTC+6", true, true);
+    drift_test_anchor(0, F + DRIFT_US, 1000, 41);
+    drift_test_anchor(900LL * 1000 * 1000,
+                      F + DRIFT_US + 900LL * 1000 * 1000, 1000, 41);
+
+    drift_sess_begin(&s, 0, 0);
+    memcpy(s.day, "20240103", sizeof(s.day));
+    cat_feed_day("20240103", NULL, 0, 100000, &df);
+    drift_feed_scan(&s, "20240103", NULL, 0, &df, 100000, 150000);
+    fmt_stamp(F / 1000000 - 21600, ts);
+    ezs_entry_t brp[1] = {
+        mk("20240103_160000_BRP.edf", 4096, ts, false)
+    };
+    cat_feed_day("20240103", brp, 1, 500000, &df);
+    drift_feed_scan(&s, "20240103", brp, 1, &df, 500000, 550000);
+
+    feed_quiet("20240103", brp, 1, &df, 60300000, 60350000, &s);
+    fmt_stamp(F / 1000000 - 21600 + 60, ts);
+    strcpy(brp[0].timestamp_raw, ts);
+    brp[0].size = 6144;
+    cat_feed_day("20240103", brp, 1, 60500000, &df);
+    drift_feed_scan(&s, "20240103", brp, 1, &df, 60500000, 60550000);
+    drift_sess_eval(&s, 60600000);
+
+    CHECK(s.est_bound_valid && !(s.flag_bits & (DF_CONTRADICTION | DF_SOURCE_DISAGREE)),
+          "AS10 local mtime + filename agree without contradiction");
+    CHECK(s.mtime_lo_us <= DRIFT_US && s.mtime_hi_us >= DRIFT_US,
+          "AS10 mtime interval contains true +36.4s drift");
+    CHECK(s.create_lo_us <= DRIFT_US && s.create_hi_us >= DRIFT_US,
+          "AS10 filename creation interval contains true +36.4s drift");
+    CHECK(s.periodic_cycle_valid &&
+          s.periodic_lo_us <= DRIFT_US && s.periodic_hi_us >= DRIFT_US,
+          "AS10 filename periodic interval contains true +36.4s drift");
+    CHECK(drift_pub_get(&rec) && rec.has_drift &&
+          rec.clock_drift_ms > 35000 && rec.clock_drift_ms < 37500,
+          "AS10 published clock_drift_ms is ~+36.4s (not +6h)");
+    CHECK(drift_estimate_json(&rec, jbuf, sizeof(jbuf)) > 0 &&
+          strstr(jbuf, "\"timezone_rule\":\"UTC+6\"") != NULL &&
+          strstr(jbuf, "\"mtime_local\":true") != NULL,
+          "AS10 JSON reports timezone_rule=UTC+6 and mtime_local=true");
+
+    /* 2. AS11 regression check in Chicago CST (UTC+6 = -21600s, mtime_local=false):
+     *    FAT mtime is UTC (22:00:xx), filename is AS11 local (16:00:xx). */
+    drift_sess_begin(&s, 0, 0);
+    memcpy(s.day, "20240103", sizeof(s.day));
+    cat_init();
+    drift_clock_set("UTC+6", true, false);
+    CHECK(!drift_host_tz_note(-18000),
+          "drift_host_tz_note ignores host TZ updates when mtime_local=false");
+    cat_feed_day("20240103", NULL, 0, 100000, &df);
+    drift_feed_scan(&s, "20240103", NULL, 0, &df, 100000, 150000);
+    fmt_stamp(F / 1000000, ts);
+    brp[0] = mk("20240103_160000_BRP.edf", 4096, ts, false);
+    cat_feed_day("20240103", brp, 1, 500000, &df);
+    drift_feed_scan(&s, "20240103", brp, 1, &df, 500000, 550000);
+    feed_quiet("20240103", brp, 1, &df, 60300000, 60350000, &s);
+    fmt_stamp(F / 1000000 + 60, ts);
+    strcpy(brp[0].timestamp_raw, ts);
+    brp[0].size = 6144;
+    cat_feed_day("20240103", brp, 1, 60500000, &df);
+    drift_feed_scan(&s, "20240103", brp, 1, &df, 60500000, 60550000);
+    drift_sess_eval(&s, 60600000);
+    CHECK(s.est_bound_valid && !(s.flag_bits & (DF_CONTRADICTION | DF_SOURCE_DISAGREE)) &&
+          s.off_lo_us <= DRIFT_US && s.off_hi_us >= DRIFT_US &&
+          drift_pub_get(&rec) &&
+          drift_estimate_json(&rec, jbuf, sizeof(jbuf)) > 0 &&
+          strstr(jbuf, "\"mtime_local\":false") != NULL,
+          "AS11 UTC mtime + local filename regression check passes");
+
+    /* 3. drift_host_tz_note validation + DST tracking in mtime_local=true */
+    drift_clock_set("UTC0", true, true);
+    CHECK(drift_host_tz_note(-18000),
+          "host CDT offset (-18000s) updates AS10 rule");
+    CHECK(!drift_host_tz_note(-18000),
+          "duplicate CDT offset (-18000s) returns false");
+    CHECK(drift_host_tz_note(19800),
+          "half-hour offset (+19800s -> UTC-5:30) accepted");
+    CHECK(drift_timezone_copy(ts, sizeof(ts), NULL) &&
+          strcmp(ts, "UTC-5:30") == 0,
+          "half-hour POSIX rule formatted as UTC-5:30");
+    CHECK(!drift_host_tz_note(20 * 3600) && !drift_host_tz_note(123),
+          "invalid out-of-range or non-minute offsets rejected");
+    CHECK(drift_host_tz_note(0) && drift_timezone_copy(ts, sizeof(ts), NULL) &&
+          strcmp(ts, "UTC0") == 0,
+          "zero offset formats as UTC0");
+
+    /* CDT session re-evaluated after starting at UTC0 aligns cleanly */
+    drift_clock_set("UTC0", true, true);
+    drift_sess_begin(&s, 0, 0);
+    memcpy(s.day, "20240103", sizeof(s.day));
+    cat_init();
+    cat_feed_day("20240103", NULL, 0, 100000, &df);
+    drift_feed_scan(&s, "20240103", NULL, 0, &df, 100000, 150000);
+    fmt_stamp(F / 1000000 - 18000, ts);
+    brp[0] = mk("20240103_170000_BRP.edf", 4096, ts, false);
+    cat_feed_day("20240103", brp, 1, 500000, &df);
+    drift_feed_scan(&s, "20240103", brp, 1, &df, 500000, 550000);
+    CHECK(drift_host_tz_note(-18000), "apply CDT (-18000s) mid-session");
+    drift_sess_eval(&s, 600000);
+    CHECK(s.est_bound_valid && !(s.flag_bits & DF_SOURCE_DISAGREE) &&
+          s.off_lo_us <= DRIFT_US && s.off_hi_us >= DRIFT_US,
+          "re-eval after host CDT update shifts both mtime and filename consistently");
+
+    drift_timezone_set("UTC0", true);
+}
+
 int main(void)
 {
     test_parser();
@@ -2844,6 +2969,7 @@ int main(void)
     test_drift();
     test_sot();
     test_update3();
+    test_as10_local_mtime();
     test_update4();
     test_update6();
     test_phase();
